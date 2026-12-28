@@ -5,7 +5,7 @@
 
   Goodix touchscreen driver (I2C, ACPI)
 
-  [![License: BSD 2-Clause](https://img.shields.io/badge/License-BSD%202--Clause-blue.svg)](./LICENSE)
+  [![License: BSD 2-Clause](https://img.shields.io/badge/License-BSD%202--Clause-AB2B28.svg)](./LICENSE)
 
   [![Русский](https://img.shields.io/badge/lang-Русский-lightgrey)](README.md)
   [![English](https://img.shields.io/badge/lang-English-blue)](README.en.md)
