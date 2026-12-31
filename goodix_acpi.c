@@ -1,7 +1,7 @@
 /*-
  * SPDX-License-Identifier: BSD-2-Clause
  *
- * Copyright (c) 2026 <your name>
+ * Copyright (c) 2026, QSBSD Contributors
  *
  * Redistribution and use in source and binary forms, with or without
  * modification, are permitted provided that the following conditions
@@ -29,14 +29,12 @@
  * Goodix GT9110 I2C touchscreen (ACPI id GDIX1002, bus address 0x14,
  * sensor grid 3840x2190, 10 contacts).  Touches are exported through evdev.
  *
- * The controller interrupt is used when the bus provides it.  If it does
- * not, or if it turns out never to fire, the driver polls the status
- * register instead, slowly while idle and quickly while touched.
+ * The status register is polled, slowly while idle and quickly while
+ * touched.
  *
  * The GpioInt (INT) and GpioIo (RST) lines from _CRS are looked up through
- * gpiobus.  FreeBSD cannot hand a GpioInt interrupt to a consumer on amd64,
- * so the lines are used to reset the controller (RST low/high, INT selects
- * the bus address) when it stops answering on the bus; data is still polled.
+ * gpiobus and used to reset the controller (RST low/high, INT selects the
+ * bus address) when it stops answering on the bus.
  */
 
 #include <sys/param.h>
@@ -81,8 +79,6 @@
 
 #define	GT_ID_RETRIES		3
 #define	GT_ERR_LIMIT		5	/* consecutive errors before recovery */
-#define	GT_IRQ_MISS_LIMIT	3	/* touches seen only by the watchdog */
-#define	GT_WATCHDOG_HZ		2	/* poll rate while the interrupt is used */
 #define	GT_DEF_ACTIVE_HZ	100
 #define	GT_DEF_IDLE_HZ		20
 
@@ -94,12 +90,7 @@ struct gt_softc {
 	device_t		dev;
 	struct evdev_dev	*evdev;
 	struct taskqueue	*tq;
-	struct task		irq_task;
 	struct timeout_task	poll_task;
-	struct resource		*irq_res;
-	void			*irq_cookie;
-	int			irq_rid;
-	u_int			irq_flag;
 
 	gpio_pin_t		gpio_int;	/* GpioInt line, may be NULL */
 	gpio_pin_t		gpio_rst;	/* GpioIo reset line, may be NULL */
@@ -111,12 +102,8 @@ struct gt_softc {
 	uint16_t		y_max;
 	u_int			nslots;
 
-	int32_t			track[GT_MAX_SLOTS];	/* -1 when slot is free */
-	int32_t			next_track;
-
 	int			active_until;	/* ticks */
 	int			errors;
-	u_int			irq_miss;
 	u_int			last_n;		/* points in the previous report */
 	int			recover_fail;	/* consecutive failed recoveries */
 	bool			err_reported;
@@ -137,9 +124,7 @@ struct gt_softc {
 	bool			asleep;
 	int			poll_active_hz;
 	int			poll_idle_hz;
-	int			using_irq;
 	int			gpio_pins;	/* bit 0: INT, bit 1: RST */
-	u_int			stat_irq;
 	u_int			stat_hits;
 	u_int			stat_recover;
 
@@ -504,31 +489,9 @@ gt_identify_reset(struct gt_softc *sc, bool quiet)
 }
 
 static void
-gt_release_all(struct gt_softc *sc)
-{
-	bool any = false;
-	u_int i;
-
-	for (i = 0; i < sc->nslots; i++) {
-		if (sc->track[i] < 0)
-			continue;
-		evdev_push_event(sc->evdev, EV_ABS, ABS_MT_SLOT, i);
-		evdev_push_event(sc->evdev, EV_ABS, ABS_MT_TRACKING_ID, -1);
-		sc->track[i] = -1;
-		any = true;
-	}
-	if (any) {
-		evdev_push_event(sc->evdev, EV_KEY, BTN_TOUCH, 0);
-		evdev_sync(sc->evdev);
-	}
-}
-
-static void
 gt_report(struct gt_softc *sc, const uint8_t *rec, u_int n)
 {
 	struct evdev_dev *ev = sc->evdev;
-	uint16_t present = 0;
-	int first_x = 0, first_y = 0;
 	u_int i;
 
 	for (i = 0; i < n; i++) {
@@ -556,39 +519,15 @@ gt_report(struct gt_softc *sc, const uint8_t *rec, u_int n)
 		y = MIN(MAX(y, 0), (int)sc->abs_y - 1);
 		GT_DBG(sc, GT_DBG_TOUCH, "slot %u x %d y %d w %d\n", slot, x, y,
 		    width);
-		if (width > GT_MAX_WIDTH)
-			width = GT_MAX_WIDTH;
 
 		evdev_push_event(ev, EV_ABS, ABS_MT_SLOT, slot);
-		if (sc->track[slot] < 0) {
-			sc->track[slot] = sc->next_track;
-			sc->next_track = (sc->next_track + 1) & 0x7fff;
-			evdev_push_event(ev, EV_ABS, ABS_MT_TRACKING_ID,
-			    sc->track[slot]);
-		}
+		evdev_push_event(ev, EV_ABS, ABS_MT_TRACKING_ID, slot);
 		evdev_push_event(ev, EV_ABS, ABS_MT_POSITION_X, x);
 		evdev_push_event(ev, EV_ABS, ABS_MT_POSITION_Y, y);
-		evdev_push_event(ev, EV_ABS, ABS_MT_TOUCH_MAJOR, width);
-		if (present == 0) {
-			first_x = x;
-			first_y = y;
-		}
-		present |= 1 << slot;
+		evdev_push_event(ev, EV_ABS, ABS_MT_TOUCH_MAJOR,
+		    MIN(width, GT_MAX_WIDTH));
 	}
-
-	for (i = 0; i < sc->nslots; i++) {
-		if (sc->track[i] >= 0 && (present & (1 << i)) == 0) {
-			evdev_push_event(ev, EV_ABS, ABS_MT_SLOT, i);
-			evdev_push_event(ev, EV_ABS, ABS_MT_TRACKING_ID, -1);
-			sc->track[i] = -1;
-		}
-	}
-
-	if (present != 0) {
-		evdev_push_event(ev, EV_ABS, ABS_X, first_x);
-		evdev_push_event(ev, EV_ABS, ABS_Y, first_y);
-	}
-	evdev_push_event(ev, EV_KEY, BTN_TOUCH, present != 0);
+	/* evdev releases the slots missing from this frame. */
 	evdev_sync(ev);
 }
 
@@ -643,7 +582,7 @@ gt_recover(struct gt_softc *sc)
 	device_printf(sc->dev, "bus errors (last %d), reinitialising controller\n",
 	    sc->last_err);
 	sc->stat_recover++;
-	gt_release_all(sc);
+	gt_report(sc, NULL, 0);
 	gt_acpi_power_on(sc);
 	pause("gtrec", hz / 20);
 	if (gt_identify_reset(sc, true) == 0) {
@@ -657,17 +596,6 @@ gt_recover(struct gt_softc *sc)
 }
 
 static void
-gt_irq_teardown(struct gt_softc *sc)
-{
-	if (sc->irq_res == NULL)
-		return;
-	bus_teardown_intr(sc->dev, sc->irq_res, sc->irq_cookie);
-	bus_release_resource(sc->dev, SYS_RES_IRQ, sc->irq_rid, sc->irq_res);
-	sc->irq_res = NULL;
-	sc->using_irq = 0;
-}
-
-static void
 gt_schedule(struct gt_softc *sc)
 {
 	sbintime_t pr = 0;
@@ -675,10 +603,7 @@ gt_schedule(struct gt_softc *sc)
 
 	if (sc->stopping || sc->suspended || !sc->opened)
 		return;
-	if (sc->irq_res != NULL) {
-		t = hz / GT_WATCHDOG_HZ;
-		pr = 50 * SBT_1MS;
-	} else if ((int)(sc->active_until - ticks) > 0) {
+	if ((int)(sc->active_until - ticks) > 0) {
 		hzv = MAX(1, sc->poll_active_hz);
 		t = hz / hzv;
 	} else {
@@ -699,13 +624,15 @@ static void
 gt_work(void *arg, int pending __unused)
 {
 	struct gt_softc *sc = arg;
-	bool from_irq;
 	int r;
 
-	if (sc->stopping || sc->suspended || !sc->opened)
+	if (sc->stopping || sc->suspended)
 		return;
+	if (!sc->opened) {
+		gt_report(sc, NULL, 0);
+		return;
+	}
 
-	from_irq = atomic_readandclear_int(&sc->irq_flag) != 0;
 	r = gt_fetch(sc);
 	if (r < 0) {
 		if (!sc->err_reported) {
@@ -719,65 +646,9 @@ gt_work(void *arg, int pending __unused)
 		if (r > 0) {
 			sc->stat_hits++;
 			sc->active_until = ticks + hz / 2;
-			if (from_irq)
-				sc->irq_miss = 0;
-			else if (sc->irq_res != NULL &&
-			    ++sc->irq_miss >= GT_IRQ_MISS_LIMIT) {
-				device_printf(sc->dev,
-				    "interrupt does not fire, polling\n");
-				gt_irq_teardown(sc);
-			}
 		}
 	}
 	gt_schedule(sc);
-}
-
-static int
-gt_intr(void *arg)
-{
-	struct gt_softc *sc = arg;
-
-	atomic_add_int(&sc->stat_irq, 1);
-	if (sc->stopping || sc->suspended || !sc->opened)
-		return (FILTER_HANDLED);
-	atomic_set_int(&sc->irq_flag, 1);
-	taskqueue_enqueue(sc->tq, &sc->irq_task);
-	return (FILTER_HANDLED);
-}
-
-static void
-gt_irq_setup(struct gt_softc *sc)
-{
-	int err;
-
-	sc->irq_rid = 0;
-	sc->irq_res = bus_alloc_resource_any(sc->dev, SYS_RES_IRQ,
-	    &sc->irq_rid, RF_ACTIVE | RF_SHAREABLE);
-	if (sc->irq_res == NULL) {
-		device_printf(sc->dev, "no interrupt resource, polling\n");
-		return;
-	}
-	err = bus_setup_intr(sc->dev, sc->irq_res,
-	    INTR_TYPE_MISC | INTR_MPSAFE, gt_intr, NULL, sc, &sc->irq_cookie);
-	if (err != 0) {
-		device_printf(sc->dev, "bus_setup_intr: %d, polling\n", err);
-		bus_release_resource(sc->dev, SYS_RES_IRQ, sc->irq_rid,
-		    sc->irq_res);
-		sc->irq_res = NULL;
-		return;
-	}
-	sc->using_irq = 1;
-	device_printf(sc->dev, "using interrupt\n");
-}
-
-static void
-gt_tunable(device_t dev, const char *name, int *var)
-{
-	char path[64];
-
-	snprintf(path, sizeof(path), "dev.%s.%d.%s", device_get_name(dev),
-	    device_get_unit(dev), name);
-	TUNABLE_INT_FETCH(path, var);
 }
 
 static void
@@ -789,34 +660,34 @@ gt_sysctl(struct gt_softc *sc)
 	struct sysctl_oid *node;
 	struct sysctl_oid_list *st;
 
-	SYSCTL_ADD_INT(ctx, kids, OID_AUTO, "invert_x", CTLFLAG_RW,
+	SYSCTL_ADD_INT(ctx, kids, OID_AUTO, "invert_x", CTLFLAG_RWTUN,
 	    &sc->invert_x, 0, "Mirror the X axis");
-	SYSCTL_ADD_INT(ctx, kids, OID_AUTO, "invert_y", CTLFLAG_RW,
+	SYSCTL_ADD_INT(ctx, kids, OID_AUTO, "invert_y", CTLFLAG_RWTUN,
 	    &sc->invert_y, 0, "Mirror the Y axis");
-	SYSCTL_ADD_INT(ctx, kids, OID_AUTO, "poll_active_hz", CTLFLAG_RW,
+	SYSCTL_ADD_INT(ctx, kids, OID_AUTO, "poll_active_hz", CTLFLAG_RWTUN,
 	    &sc->poll_active_hz, 0, "Polling rate while touched");
-	SYSCTL_ADD_INT(ctx, kids, OID_AUTO, "poll_idle_hz", CTLFLAG_RW,
+	SYSCTL_ADD_INT(ctx, kids, OID_AUTO, "poll_idle_hz", CTLFLAG_RWTUN,
 	    &sc->poll_idle_hz, 0, "Polling rate while idle");
-	SYSCTL_ADD_INT(ctx, kids, OID_AUTO, "using_irq", CTLFLAG_RD,
-	    &sc->using_irq, 0, "Interrupt in use (0 = polling)");
 	SYSCTL_ADD_INT(ctx, kids, OID_AUTO, "gpio_pins", CTLFLAG_RD,
 	    &sc->gpio_pins, 0, "GPIO lines found (bit 0: INT, bit 1: RST)");
-	SYSCTL_ADD_UINT(ctx, kids, OID_AUTO, "irq_count", CTLFLAG_RD,
-	    &sc->stat_irq, 0, "Interrupts received");
 	SYSCTL_ADD_UINT(ctx, kids, OID_AUTO, "reports", CTLFLAG_RD,
 	    &sc->stat_hits, 0, "Reports delivered");
 	SYSCTL_ADD_UINT(ctx, kids, OID_AUTO, "recoveries", CTLFLAG_RD,
 	    &sc->stat_recover, 0, "Controller reinitialisations");
 
-	SYSCTL_ADD_INT(ctx, kids, OID_AUTO, "swap_xy", CTLFLAG_RD,
+	SYSCTL_ADD_INT(ctx, kids, OID_AUTO, "swap_xy", CTLFLAG_RDTUN,
 	    &sc->swap_xy, 0, "Axes swapped (set before load)");
+	SYSCTL_ADD_INT(ctx, kids, OID_AUTO, "x_override", CTLFLAG_RDTUN,
+	    &sc->x_override, 0, "Panel width override");
+	SYSCTL_ADD_INT(ctx, kids, OID_AUTO, "y_override", CTLFLAG_RDTUN,
+	    &sc->y_override, 0, "Panel height override");
 	SYSCTL_ADD_U16(ctx, kids, OID_AUTO, "x_max", CTLFLAG_RD,
 	    &sc->x_max, 0, "Panel width (override: x_override tunable)");
 	SYSCTL_ADD_U16(ctx, kids, OID_AUTO, "y_max", CTLFLAG_RD,
 	    &sc->y_max, 0, "Panel height (override: y_override tunable)");
-	SYSCTL_ADD_INT(ctx, kids, OID_AUTO, "suspend_sleep", CTLFLAG_RW,
+	SYSCTL_ADD_INT(ctx, kids, OID_AUTO, "suspend_sleep", CTLFLAG_RWTUN,
 	    &sc->suspend_sleep, 0, "Put the controller to sleep in suspend");
-	SYSCTL_ADD_INT(ctx, kids, OID_AUTO, "debug", CTLFLAG_RW,
+	SYSCTL_ADD_INT(ctx, kids, OID_AUTO, "debug", CTLFLAG_RWTUN,
 	    &sc->debug, 0,
 	    "Debug mask: 1 init/power, 2 bus errors, 4 touch reports");
 
@@ -847,7 +718,6 @@ gt_ev_open(struct evdev_dev *ev)
 	struct gt_softc *sc = evdev_get_softc(ev);
 
 	sc->opened = true;
-	atomic_store_rel_int(&sc->irq_flag, 0);
 	if (sc->tq != NULL && !sc->stopping)
 		taskqueue_enqueue_timeout(sc->tq, &sc->poll_task, 0);
 	return (0);
@@ -890,24 +760,13 @@ gt_attach(device_t dev)
 {
 	struct gt_softc *sc = device_get_softc(dev);
 	struct evdev_dev *ev;
-	u_int i;
 	int err;
 
 	sc->dev = dev;
-	for (i = 0; i < GT_MAX_SLOTS; i++)
-		sc->track[i] = -1;
 	sc->poll_active_hz = GT_DEF_ACTIVE_HZ;
 	sc->poll_idle_hz = GT_DEF_IDLE_HZ;
 	sc->suspend_sleep = 1;
-	gt_tunable(dev, "invert_x", &sc->invert_x);
-	gt_tunable(dev, "invert_y", &sc->invert_y);
-	gt_tunable(dev, "swap_xy", &sc->swap_xy);
-	gt_tunable(dev, "x_override", &sc->x_override);
-	gt_tunable(dev, "y_override", &sc->y_override);
-	gt_tunable(dev, "debug", &sc->debug);
-	gt_tunable(dev, "suspend_sleep", &sc->suspend_sleep);
-	gt_tunable(dev, "poll_active_hz", &sc->poll_active_hz);
-	gt_tunable(dev, "poll_idle_hz", &sc->poll_idle_hz);
+	gt_sysctl(sc);				/* also loads the tunables */
 
 	gt_gpio_attach(sc);
 
@@ -940,38 +799,34 @@ gt_attach(device_t dev)
 	evdev_support_prop(ev, INPUT_PROP_DIRECT);
 	evdev_support_event(ev, EV_SYN);
 	evdev_support_event(ev, EV_ABS);
-	evdev_support_event(ev, EV_KEY);
-	evdev_support_key(ev, BTN_TOUCH);
-	evdev_support_abs(ev, ABS_X, 0, sc->abs_x - 1, 0, 0, 0);
-	evdev_support_abs(ev, ABS_Y, 0, sc->abs_y - 1, 0, 0, 0);
 	evdev_support_abs(ev, ABS_MT_SLOT, 0, sc->nslots - 1, 0, 0, 0);
-	evdev_support_abs(ev, ABS_MT_TRACKING_ID, -1, 0x7fff, 0, 0, 0);
 	evdev_support_abs(ev, ABS_MT_POSITION_X, 0, sc->abs_x - 1, 0, 0, 0);
 	evdev_support_abs(ev, ABS_MT_POSITION_Y, 0, sc->abs_y - 1, 0, 0, 0);
 	evdev_support_abs(ev, ABS_MT_TOUCH_MAJOR, 0, GT_MAX_WIDTH, 0, 0, 0);
 
-	sc->tq = taskqueue_create_fast("goodix_acpi", M_WAITOK,
+	evdev_set_flag(ev, EVDEV_FLAG_MT_AUTOREL);
+	evdev_set_flag(ev, EVDEV_FLAG_MT_STCOMPAT);
+
+	sc->tq = taskqueue_create("goodix_acpi", M_WAITOK,
 	    taskqueue_thread_enqueue, &sc->tq);
 	taskqueue_start_threads(&sc->tq, 1, PI_TTY, "%s taskq",
 	    device_get_nameunit(dev));
-	TASK_INIT(&sc->irq_task, 0, gt_work, sc);
 	TIMEOUT_TASK_INIT(sc->tq, &sc->poll_task, 0, gt_work, sc);
 
 	evdev_set_methods(ev, sc, &gt_evdev_methods);
+	sc->evdev = ev;				/* ev_open may run at once */
 	err = evdev_register(ev);
 	if (err != 0) {
 		device_printf(dev, "evdev_register: %d\n", err);
 		taskqueue_free(sc->tq);
 		sc->tq = NULL;
 		evdev_free(ev);
+		sc->evdev = NULL;
 		gt_gpio_detach(sc);
 		return (err);
 	}
-	sc->evdev = ev;
 
 	(void)gt_write8(sc, GT_REG_STATE, 0);	/* drop stale report */
-	gt_sysctl(sc);
-	gt_irq_setup(sc);
 
 	return (0);
 }
@@ -985,11 +840,6 @@ gt_detach(device_t dev)
 	if (sc->tq != NULL) {
 		taskqueue_cancel_timeout(sc->tq, &sc->poll_task, NULL);
 		taskqueue_drain_timeout(sc->tq, &sc->poll_task);
-		taskqueue_drain(sc->tq, &sc->irq_task);
-	}
-	gt_irq_teardown(sc);
-	if (sc->tq != NULL) {
-		taskqueue_drain(sc->tq, &sc->irq_task);
 		taskqueue_free(sc->tq);
 		sc->tq = NULL;
 	}
@@ -1010,8 +860,7 @@ gt_suspend(device_t dev)
 	sc->suspended = true;
 	taskqueue_cancel_timeout(sc->tq, &sc->poll_task, NULL);
 	taskqueue_drain_timeout(sc->tq, &sc->poll_task);
-	taskqueue_drain(sc->tq, &sc->irq_task);
-	gt_release_all(sc);
+	gt_report(sc, NULL, 0);
 	gt_sleep(sc);
 	return (0);
 }
@@ -1028,8 +877,6 @@ gt_resume(device_t dev)
 		device_printf(dev, "controller silent after resume\n");
 	(void)gt_write8(sc, GT_REG_STATE, 0);
 	gt_clear_errors(sc);
-	atomic_store_rel_int(&sc->irq_flag, 0);
-	sc->irq_miss = 0;
 	sc->suspended = false;
 	if (sc->opened)
 		taskqueue_enqueue_timeout(sc->tq, &sc->poll_task, hz / 10);

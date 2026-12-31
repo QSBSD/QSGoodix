@@ -25,8 +25,8 @@ QSGoodix is a FreeBSD kernel module for Goodix touchscreens connected over I2C a
 **Multitouch via evdev**
  - Up to 10 simultaneous touches, ABS_MT protocol (slots)
 
-**Interrupt or polling**
- - If the interrupt is unavailable or does not fire, the driver polls the controller: slowly when idle, quickly during a touch
+**Polling**
+ - The driver polls the controller: slowly when idle, quickly during a touch
 
 **Controller reset via GPIO**
  - The INT and RST lines are taken from `_CRS`. If the controller does not respond on the bus (at startup, after resume, or after a series of errors), the driver resets it via RST
